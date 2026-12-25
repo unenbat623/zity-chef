@@ -5,7 +5,9 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { Ratelimit } from '@upstash/ratelimit';
 import { aiResponseCache, ocrResultCache, redisClient, cacheBackend } from './cache.js';
-import { isSupabaseConfigured, supabasePublic } from './supabase.js';
+import { platform } from './lib/platform.js';
+import { schemas, validateBody } from './lib/validate.js';
+import { isSupabaseConfigured, supabaseAdmin, supabasePublic } from './supabase.js';
 import inventoryRouter from './routes/inventory.js';
 import ordersRouter from './routes/orders.js';
 import aiRouter from './routes/ai.js';
@@ -21,10 +23,19 @@ import odooRouter from './routes/odoo.js';
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 /**
- * Builds a rate-limit middleware. Uses Upstash Redis (shared across instances)
+ * Builds a rate-limit middleware. On Cloudflare the limits are the bindings in
+ * wrangler.jsonc. Elsewhere it uses Upstash Redis (shared across instances)
  * when configured, otherwise falls back to per-instance in-memory limiting.
  */
 function makeLimiter(max: number, prefix: string, message?: object) {
+  const binding = platform.limiters[prefix];
+  if (binding) {
+    return async (req: Request, res: Response, next: NextFunction) => {
+      const { success } = await binding.limit({ key: req.ip || 'anon' });
+      if (!success) return res.status(429).json(message || { error: 'Too many requests' });
+      return next();
+    };
+  }
   if (redisClient) {
     const rl = new Ratelimit({
       redis: redisClient,
@@ -107,16 +118,16 @@ export function createApp(): Express {
   // shell is not a cross-origin concern; calling the API is.
   app.use(
     '/api',
-    cors({
-      origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin) || !IS_PROD) {
-          callback(null, true);
-        } else {
-          callback(new Error('Blocked by CORS policy'));
-        }
-      },
-      credentials: true,
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-Id'],
+    cors((req, done) => {
+      const origin = req.headers.origin;
+      // A browser also sends Origin when the page posts to its own server.
+      const isOwnPage = Boolean(origin) && origin!.replace(/^https?:\/\//, '') === req.headers.host;
+      const isAllowed = !origin || isOwnPage || allowedOrigins.includes(origin) || !IS_PROD;
+      done(isAllowed ? null : new Error('Blocked by CORS policy'), {
+        origin: true,
+        credentials: true,
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Guest-Id'],
+      });
     })
   );
 
@@ -124,7 +135,14 @@ export function createApp(): Express {
   // of their size, which is the difference between a snappy and a sluggish app
   // on a Mongolian mobile connection. A CDN in front would do this too, but the
   // single-service deployments (Render, Docker, Fly) have nothing in front.
-  app.use(compression());
+  // Cloudflare compresses at the edge.
+  if (!platform.isWorker) app.use(compression());
+
+  // vercel.json set this for every API answer.
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    next();
+  });
 
   // Only the OCR endpoint receives bytes — it takes a base64 image. Everything
   // else exchanges small JSON: community posts carry an image *URL*, because the
@@ -164,6 +182,53 @@ export function createApp(): Express {
       error: 'Хэт олон төлбөрийн хүсэлт. 1 минут хүлээгээд дахин оролдоно уу.',
       errorEn: 'Too many payment requests. Please wait 1 minute before retrying.',
     })
+  );
+
+  const limitWrites = makeLimiter(120, 'write', {
+    error: 'Хэт олон хүсэлт илгээгдлээ. 1 минут хүлээгээд дахин оролдоно уу.',
+    errorEn: 'Too many requests. Please wait 1 minute before retrying.',
+  });
+  // Reads have the general limit; QPay's callback has the payments one.
+  app.use('/api/', (req, res, next) =>
+    ['GET', 'HEAD', 'OPTIONS'].includes(req.method) || req.path === '/payments/qpay/callback'
+      ? next()
+      : limitWrites(req, res, next)
+  );
+
+  // ── Configuration ───────────────────────────────────────────────────────
+  // server/index.ts refuses to start in this state. A Worker or a serverless
+  // function has no start to refuse, and answering from per-instance memory
+  // would accept data and then lose it — so say what is wrong instead.
+  if (IS_PROD && !(isSupabaseConfigured && supabaseAdmin)) {
+    app.use('/api', (req, res, next) => {
+      if (req.path === '/health') return next();
+      const text =
+        'Сервер бүрэн тохируулагдаагүй байна: өгөгдлийн сангийн холболт (Supabase) дутуу. Админд мэдэгдэнэ үү.';
+      return res.status(503).json({ error: 'SERVER_NOT_CONFIGURED', message: text, text });
+    });
+  }
+
+  // ── Request bodies ──────────────────────────────────────────────────────
+  app.post('/api/inventory', validateBody(schemas.inventoryItem));
+  app.put('/api/inventory/:id', validateBody(schemas.inventoryItem));
+  app.post('/api/orders', validateBody(schemas.order));
+  app.post('/api/store/checkout/validate', validateBody(schemas.checkout));
+  app.post('/api/payments/qpay/create', validateBody(schemas.invoice));
+  app.post('/api/payments/qpay/check', validateBody(schemas.invoiceCheck));
+  app.post('/api/loyalty/points', validateBody(schemas.points));
+  app.post('/api/community/posts', validateBody(schemas.post));
+  app.post('/api/community/posts/:id/comments', validateBody(schemas.comment));
+  app.post('/api/community/posts/:id/like', validateBody(schemas.like));
+  app.post('/api/community/users/:id/follow', validateBody(schemas.follow));
+  app.post('/api/community/stories', validateBody(schemas.story));
+  app.post('/api/push/subscribe', validateBody(schemas.subscription));
+  app.post('/api/push/send-test', validateBody(schemas.pushTest));
+  app.post('/api/ai/chat', validateBody(schemas.chat));
+  app.post('/api/ai/ocr', validateBody(schemas.receipt));
+  app.post('/api/chef/orders/:id/status', validateBody(schemas.orderStatus));
+  app.post(
+    ['/api/odoo/orders', '/api/odoo/orders/status', '/api/odoo/orders/:id/retry'],
+    validateBody(schemas.odooOrder)
   );
 
   // ── Routes ──────────────────────────────────────────────────────────────

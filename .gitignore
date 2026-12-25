@@ -10,3 +10,7 @@ coverage/
 # Local scratch harnesses (playwright probes)
 *.tmp.mjs
 .vercel
+
+# Cloudflare
+.wrangler
+.dev.vars*

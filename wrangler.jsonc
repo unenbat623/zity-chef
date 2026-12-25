@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zity-chef",
+  "account_id": "443e287f504a7a5e3157e2e63a6e98c3",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": { "directory": "dist", "not_found_handling": "single-page-application", "run_worker_first": ["/api", "/api/*"] },
+  // Always production, `wrangler dev` included: outside it, payments are simulated and CORS allows every origin.
+  "define": { "process.env.NODE_ENV": "\"production\"" },
+  "vars": {
+    // The web app itself, the storefront, and the iOS and Android shells.
+    "ALLOWED_ORIGINS": "https://zity-chef.batbaatarunenbat20.workers.dev,https://zity-shop.batbaatarunenbat20.workers.dev,capacitor://localhost,https://localhost",
+    "QPAY_CALLBACK_URL": "https://zity-chef.batbaatarunenbat20.workers.dev/api/payments/qpay/callback"
+  },
+  // Requests per IP address per minute; see makeLimiter calls in server/app.ts.
+  "ratelimits": [
+    { "name": "LIMIT_GENERAL", "namespace_id": "3701", "simple": { "limit": 250, "period": 60 } },
+    { "name": "LIMIT_WRITE", "namespace_id": "3702", "simple": { "limit": 120, "period": 60 } },
+    { "name": "LIMIT_AI", "namespace_id": "3703", "simple": { "limit": 30, "period": 60 } },
+    { "name": "LIMIT_PAYMENTS_CREATE", "namespace_id": "3704", "simple": { "limit": 20, "period": 60 } },
+    { "name": "LIMIT_PAYMENTS", "namespace_id": "3705", "simple": { "limit": 90, "period": 60 } }
+  ],
+  // Hourly Odoo reconciliation; does nothing until the ODOO_* secrets are set.
+  "triggers": { "crons": ["0 * * * *"] },
+  "observability": { "enabled": true }
+}

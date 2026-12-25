@@ -6,6 +6,7 @@ import {
   requireSignedIn,
 } from '../middleware/auth.js';
 import { isSupabaseConfigured, getSupabaseForUser, supabaseAdmin } from '../supabase.js';
+import { runInBackground } from '../lib/platform.js';
 import { releaseStock, reserveStock } from '../lib/stock.js';
 import { consumePaidOrderIntent, revertConsumedIntentToPaid } from './payments.js';
 import { computeDiscount, deliveryFeeFor, resolveCoupon } from './store.js';
@@ -230,7 +231,9 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
     }
 
     const orderRef = `ZITY-${Math.floor(100000 + Math.random() * 900000)}`;
-    const { data, error } = await db
+    // The service role, because customers may not write orders themselves: a
+    // direct insert would be a "paid" order nobody paid for.
+    const { data, error } = await (supabaseAdmin ?? db)
       .from('orders')
       .insert({
         user_id: userId,
@@ -274,7 +277,7 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
     if (redemption.redemptionId) await attachRedemptionToOrder(redemption.redemptionId, data.id);
 
     if (ODOO_AUTO_SYNC_ORDERS) {
-      void syncChefOrderToOdoo({
+      const sync = syncChefOrderToOdoo({
         orderKey: data.order_ref || data.id,
         userId,
         userEmail: req.user?.email,
@@ -287,6 +290,7 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
       }).then((result) => {
         if (!result.success) console.warn(`[Odoo auto-sync] ${data.order_ref}: ${result.message}`);
       });
+      runInBackground(sync);
     }
     return res.status(201).json({ order: rowToOrder(data), source: 'supabase' });
   }
@@ -349,10 +353,13 @@ router.post('/:id/cancel', requireSignedIn, async (req: AuthenticatedRequest, re
     // `.neq('status', 'cancelled')` makes this the single point where the
     // order actually transitions: a concurrent second cancel finds no row to
     // update and skips every side effect below instead of running them twice.
-    const { data: updated, error } = await db
+    // The order was read as the customer, so row level security has already
+    // established that it is theirs.
+    const { data: updated, error } = await (supabaseAdmin ?? db)
       .from('orders')
       .update({ status: 'cancelled' })
       .eq('id', order.id)
+      .eq('user_id', req.user!.id)
       .neq('status', 'cancelled')
       .select('id')
       .maybeSingle();
@@ -392,9 +399,11 @@ router.post('/:id/cancel', requireSignedIn, async (req: AuthenticatedRequest, re
     // the cancellation in Chef already succeeded and must not be undone by an
     // Odoo outage — failures land in the Odoo sync log for the operator.
     if (ODOO_AUTO_SYNC_ORDERS) {
-      void cancelChefOrderInOdoo({ orderKey: order.id, userId: req.user!.id }).catch((err) =>
-        console.warn(
-          `[Odoo cancel] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+      runInBackground(
+        cancelChefOrderInOdoo({ orderKey: order.id, userId: req.user!.id }).catch((err) =>
+          console.warn(
+            `[Odoo cancel] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+          )
         )
       );
     }

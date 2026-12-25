@@ -79,6 +79,24 @@ docker run -p 3002:3002 --env-file .env zity-chef
 function (same `createApp()` as the server). Set the env vars in the Vercel
 dashboard. Note: use Upstash Redis in serverless (in-memory cache is per-cold-start).
 
+### Option D — Cloudflare Workers
+`wrangler.jsonc` serves `dist/` as static assets and runs the same `createApp()`
+for `/api/*` from `worker/index.ts`. The database stays on Supabase.
+
+```bash
+npm run db:push                         # apply supabase/migrations first
+npx wrangler secret put SUPABASE_URL    # repeat per secret, see step 2
+npm run deploy                          # typecheck, build, wrangler deploy
+```
+
+- Required secrets: `SUPABASE_URL`, `SUPABASE_ANON_KEY`,
+  `SUPABASE_SERVICE_ROLE_KEY`, `CHEF_ADMIN_EMAILS`. Without the first three
+  every API call except `/api/health` answers `503 SERVER_NOT_CONFIGURED`.
+- `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are read from `.env` **at build time**.
+- Rate limits are bindings in `wrangler.jsonc`; Upstash is only needed for a shared AI cache.
+- The hourly cron does the Odoo reconciliation. Set `ODOO_RECONCILE_INTERVAL_MINUTES=0` to turn it off.
+- Run locally: put the secrets in `.dev.vars` and run `npm run cf:dev`.
+
 ## 4. CDN & caching
 
 Front the host with **Cloudflare** (good Asia PoPs for Mongolia). Hashed assets

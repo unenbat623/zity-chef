@@ -23,10 +23,12 @@
     "start": "NODE_ENV=production tsx server/index.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit",
+    "lint": "tsc --noEmit && tsc -p worker",
     "qpay:check": "node scripts/qpay-preflight.mjs",
     "domain:set": "node scripts/set-domains.mjs",
-    "connect": "node scripts/connect-api.mjs"
+    "connect": "node scripts/connect-api.mjs",
+    "cf:dev": "npm run build && wrangler dev",
+    "deploy": "npm run lint && npm run build && wrangler deploy"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
@@ -51,13 +53,15 @@
     "react-dom": "^19.0.0",
     "tsx": "^4.21.0",
     "vite": "^6.2.0",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@capacitor/android": "^8.5.2",
     "@capacitor/cli": "^8.5.2",
     "@capacitor/core": "^8.5.2",
     "@capacitor/ios": "^8.5.2",
+    "@cloudflare/workers-types": "^5.20261223.1",
     "@testing-library/dom": "^10.4.1",
     "@testing-library/react": "^16.3.2",
     "@types/cors": "^2.8.19",
@@ -76,9 +80,11 @@
     "tailwindcss": "^4.1.14",
     "typescript": "~5.8.2",
     "vite": "^6.2.0",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.10",
+    "wrangler": "^4.177.0"
   },
   "overrides": {
-    "qs": "^6.16.0"
+    "qs": "^6.16.0",
+    "iconv-lite": "^0.6.3"
   }
 }

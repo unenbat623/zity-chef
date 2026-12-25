@@ -2,6 +2,7 @@ import express from 'express';
 import { AuthenticatedRequest, authenticateToken, isGuestId } from '../middleware/auth.js';
 import { supabaseAdmin, isSupabaseConfigured } from '../supabase.js';
 import { markChefOrderDeliveredInOdoo } from './odoo.js';
+import { runInBackground } from '../lib/platform.js';
 import { stockFridgeFromOrder } from '../lib/fridgeRestock.js';
 import { awardPointsForOrder } from '../lib/loyalty.js';
 
@@ -229,17 +230,25 @@ router.post('/orders/:id/status', async (req: AuthenticatedRequest, res) => {
   if (requestedStatus === 'delivered') {
     // Delivered means the food is in the customer's hands — so it belongs in
     // their fridge, which is where the next recipe suggestion reads from.
-    void stockFridgeFromOrder(order.id).catch((err) =>
-      console.warn(
-        `[fridge restock] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+    runInBackground(
+      stockFridgeFromOrder(order.id).catch((err) =>
+        console.warn(
+          `[fridge restock] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+        )
       )
     );
-    void awardPointsForOrder(order.id).catch((err) =>
-      console.warn(`[loyalty] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`)
+    runInBackground(
+      awardPointsForOrder(order.id).catch((err) =>
+        console.warn(
+          `[loyalty] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+        )
+      )
     );
-    void markChefOrderDeliveredInOdoo({ orderKey: order.id }).catch((err) =>
-      console.warn(
-        `[Odoo delivery] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+    runInBackground(
+      markChefOrderDeliveredInOdoo({ orderKey: order.id }).catch((err) =>
+        console.warn(
+          `[Odoo delivery] ${order.order_ref}: ${err instanceof Error ? err.message : 'failed'}`
+        )
       )
     );
   }

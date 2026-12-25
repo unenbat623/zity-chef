@@ -105,9 +105,11 @@ let globalMemoryUsage = { day: '', count: 0 };
 async function consumeGlobalBudget(accessToken?: string): Promise<boolean> {
   if (GLOBAL_DAILY_LIMIT <= 0) return true; // 0 or less disables the ceiling
 
-  if (accessToken && isSupabaseConfigured) {
+  // Callers without a session count too: per-instance memory is no ceiling when
+  // the platform starts as many instances as it likes.
+  const db = accessToken && isSupabaseConfigured ? getSupabaseForUser(accessToken) : supabaseAdmin;
+  if (db) {
     try {
-      const db = getSupabaseForUser(accessToken);
       const { data, error } = await db.rpc('consume_global_ai_budget', {
         p_limit: GLOBAL_DAILY_LIMIT,
       });

@@ -6,6 +6,7 @@ import {
   requireSignedIn,
 } from '../middleware/auth.js';
 import { refundOrderPayment } from './payments.js';
+import { deliveryFeeFor } from './store.js';
 import { stockFridgeFromOrder } from '../lib/fridgeRestock.js';
 import { releaseStock } from '../lib/stock.js';
 import { awardPointsForOrder, refundPointsForOrder } from '../lib/loyalty.js';
@@ -41,7 +42,7 @@ const ODOO_CREDIT_NOTE_JOURNAL_ID = Number(process.env.ODOO_CREDIT_NOTE_JOURNAL_
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 /** Same shape, unanchored — for ids that carry a uuid inside a longer string. */
 const EMBEDDED_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
-const isOdooConfigured = Boolean(ODOO_URL && ODOO_DB && ODOO_USERNAME && ODOO_API_KEY);
+export const isOdooConfigured = Boolean(ODOO_URL && ODOO_DB && ODOO_USERNAME && ODOO_API_KEY);
 
 let authCache: { uid: number; expiresAt: number } | null = null;
 
@@ -379,6 +380,10 @@ function orderFromPayload(options: SyncOrderOptions): StoreOrderRow | null {
     ),
     payment_method: firstString(payload.paymentMethod, 'qpay'),
     status: 'paid',
+    delivery_fee: deliveryFeeFor(
+      'delivery',
+      Number(payload.amountTotal ?? payload.totalAmount) || 0
+    ),
     external_order_id: orderRef,
     odoo_order_ref: null,
     odoo_order_id: null,
@@ -777,6 +782,10 @@ async function createOdooSaleOrder(
 
 /** True when the order was settled through a payment provider, not on delivery. */
 function orderWasPrepaid(order: StoreOrderRow): boolean {
+  // Only an order this server took a verified payment for carries its invoice
+  // id. One described by the request body (orderFromPayload) never does, so it
+  // is invoiced as unpaid however it says it was paid.
+  if (!order.payment_invoice_id) return false;
   return ['qpay', 'card', 'socialpay'].includes(String(order.payment_method || '').toLowerCase());
 }
 
@@ -1692,11 +1701,20 @@ router.post(
       });
     }
 
+    // Prices are the server's: a stored order has its own, and one that exists
+    // only in this request is priced by Odoo's list (pricePerUnit 0).
+    const { discountAmount, discount_amount, deliveryFee, delivery_fee, ...body } = req.body;
+    const unpriced = (line: any) => ({ ...line, price: 0, priceUnit: 0 });
     const result = await syncChefOrderToOdoo({
       orderKey,
       userId: req.user!.id,
       userEmail: req.user!.email,
-      payload: req.body,
+      payload: {
+        ...body,
+        delivery: { ...body.delivery, fee: undefined },
+        lines: body.lines?.map(unpriced),
+        items: body.items?.map(unpriced),
+      },
     });
     return res.status(result.status).json(result);
   }
@@ -1952,7 +1970,8 @@ router.post(
         req.body?.paymentStatus,
         req.body?.payment_status
       ).toLowerCase();
-      const paid = paymentStatus === 'paid' || orderWasPrepaid(order);
+      // A customer's word is not a payment; an operator's is.
+      const paid = (isChefAdmin(req) && paymentStatus === 'paid') || orderWasPrepaid(order);
       const invoice = await createInvoiceForOrder(order, paid);
       await markOrderInvoice(order.id, invoice.invoiceRef, invoice.id, invoice.status);
       await addPersistentLog(

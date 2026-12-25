@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { GoogleGenAI } from '@google/genai';
 import { aiResponseCache, ocrResultCache } from '../cache.js';
 import { authenticateToken, AuthenticatedRequest, isGuestId } from '../middleware/auth.js';
+import { platform } from '../lib/platform.js';
 import { consumeAiQuota, peekAiQuota } from '../lib/subscription.js';
 import { getRecipeCatalog, renderCatalog } from '../lib/recipeCatalog.js';
 
@@ -40,9 +41,12 @@ function describeKeyProblem(key: string): string | null {
 
 const GEMINI_KEY_PROBLEM = describeKeyProblem(GEMINI_KEY);
 
+const IS_PROD = process.env.NODE_ENV === 'production';
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
 const PROVIDER = process.env.AI_PROVIDER || (GEMINI_KEY ? 'gemini' : 'ollama');
+const isAiConfigured =
+  PROVIDER === 'gemini' ? Boolean(GEMINI_KEY) : !IS_PROD || Boolean(process.env.OLLAMA_URL);
 
 // Primary model first; the `-latest` alias is a safety net for the day the
 // pinned id is retired or is temporarily out of capacity.
@@ -75,7 +79,14 @@ function generationConfig(system: string) {
 
 let geminiClient: GoogleGenAI | null = null;
 function gemini() {
-  if (!geminiClient) geminiClient = new GoogleGenAI({ apiKey: GEMINI_KEY });
+  if (!geminiClient) {
+    // The SDK reads this variable itself on Node, but not in its Workers build.
+    const baseUrl = process.env.GOOGLE_GEMINI_BASE_URL;
+    geminiClient = new GoogleGenAI({
+      apiKey: GEMINI_KEY,
+      ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
+    });
+  }
   return geminiClient;
 }
 
@@ -104,6 +115,8 @@ function isTransient(err: unknown): boolean {
 
 // ── Chat completion across providers ──────────────────────────────────────────
 async function ollamaChat(system: string, message: string): Promise<string> {
+  // The localhost default is a developer's machine; a deployment has none.
+  if (IS_PROD && !process.env.OLLAMA_URL) throw new Error('AI_NOT_CONFIGURED');
   const r = await fetch(`${OLLAMA_URL}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -201,13 +214,18 @@ function unavailableMessage(err: unknown, lang: string): string {
   // "Try again shortly" is a lie when the key itself is wrong — say so instead.
   const misconfigured = /AI_MISCONFIGURED|ByteString/i.test(message);
 
+  const notConfigured = message === 'AI_NOT_CONFIGURED';
+
   if (lang === 'mn') {
+    if (notConfigured)
+      return 'AI туслах хараахан идэвхжээгүй байна. Админ тохируулах шаардлагатай. ⚙️';
     if (misconfigured)
       return 'AI тохиргоо буруу байна. Админ GEMINI_API_KEY-г шалгах шаардлагатай. ⚙️';
     return quota
       ? 'AI-н хүсэлтийн хязгаар түр дүүрлээ. 1 минутын дараа дахин оролдоно уу. 🙏'
       : 'AI туслах түр холбогдохгүй байна. Хэсэг хүлээгээд дахин оролдоно уу. 🙏';
   }
+  if (notConfigured) return 'The AI assistant is not set up yet — an admin needs to enable it. ⚙️';
   if (misconfigured) return 'The AI is misconfigured — an admin needs to check GEMINI_API_KEY. ⚙️';
   return quota
     ? 'The AI request limit is temporarily full. Please try again in a minute. 🙏'
@@ -324,7 +342,8 @@ router.post('/chat', authenticateToken, async (req: AuthenticatedRequest, res) =
   // Joining a request already in flight costs nothing extra, exactly like a
   // cache hit — so it must not spend the caller's allowance either. Checked
   // before consumeAiQuota, which is where it used to silently burn one.
-  if (inflight.has(cacheKey)) {
+  // Not on Workers, where one request may not wait on another's I/O.
+  if (!platform.isWorker && inflight.has(cacheKey)) {
     try {
       const text = await inflight.get(cacheKey)!;
       return res.json({ text, fromCache: true });
@@ -333,6 +352,13 @@ router.post('/chat', authenticateToken, async (req: AuthenticatedRequest, res) =
         .status(503)
         .json({ error: 'AI_UNAVAILABLE', text: unavailableMessage(err, lang), degraded: true });
     }
+  }
+
+  if (!isAiConfigured) {
+    const err = new Error('AI_NOT_CONFIGURED');
+    return res
+      .status(503)
+      .json({ error: 'AI_NOT_CONFIGURED', text: unavailableMessage(err, lang), degraded: true });
   }
 
   // Every uncached answer is a real bill — claim it against the daily quota
